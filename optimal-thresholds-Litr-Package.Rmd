@@ -1,0 +1,327 @@
+---
+title: "Creating the ``r params$package_name`` R package"
+author: "Farhad de Sousa"
+date: "05-09-2025"
+knit: litr::render
+output: litr::litr_html_document
+params:
+  package_name: "optimalThreshold"
+  package_parent_dir: "." # <-- relative to this file's location
+---
+
+<!-- This Rmd file contains all the code needed to define an R package.  Press "Knit" in RStudio or more generally run `litr::render("name-of-this-file.Rmd")` to generate the R package.  Remember that when you want to modify anything about the R package, you should modify this document rather than the package that is outputted.
+-->
+
+## Package setup
+
+We start by specifying the information needed in the DESCRIPTION file of the R package.
+
+```{r package-setup, message=FALSE, results='hide'}
+usethis::create_package(
+  path = ".",
+  fields = list(
+    Package = params$package_name,
+    Version = "0.0.0.9000",
+    Title = "Optimal Data‑Driven Thresholds for Wearable‑Device Distributiosn via Piecewise Linearization of Quantile Functions",
+    Description = "This package implements the optimal thresholding method proposed in Park et al., which finds a good piecewise linearization of qunatile functions for wearable device data. The paper can be found at: https://arxiv.org/pdf/2501.11777.",
+    `Authors@R` = person(
+      given = "Farhad",
+      family = "de Sousa",
+      email = "fdesousa@usc.edu",
+      role = c("aut", "cre")
+      )
+  )
+)
+usethis::use_mit_license(copyright_holder = "F. Last")
+```
+
+# Introduction
+
+Wearable sensors such as **continuous‑glucose monitors (CGMs)** produce dense time‑series which are
+usually condensed into *time‑in‑range* (TIR) statistics by **fixing thresholds**.  Park et al. propose to *optimise* those thresholds so that the resulting histogram‐based summaries preserve either (1) each individual distribution
+$h\_i$ or (2) the pairwise geometry of the sample.  Let $t={t_1,\dots,t_K}$ be candidate cut‑offs
+within $[a,b]$.
+
+## Loss‑1: distribution fidelity
+
+$$
+\mathcal L_1(t;h)\;=\;\frac1n \sum_{i=1}^n d_W^2\bigl(h_i, h_i^{(t)}\bigr),\tag{1}
+$$
+
+where $d_W$ is the quadratic 2‑Wasserstein distance and $h_i^{(t)}$ denotes the histogram obtained
+by *amalgamating* the bins between successive thresholds.
+
+## Loss‑2: geometry preservation
+
+$$
+\mathcal L_2(t;h)=\frac2{n(n-1)}\sum_{i<j}\Bigl[d_W(h_i,h_j)-d_W\bigl(h_i^{(t)},h_j^{(t)}\bigr)\Bigr]^2.\tag{2}
+$$
+
+Because $d_W$ in 1‑D admits the **quantile representation**
+$d_W^2(\mu,\nu)=\int_0^1 \bigl(q_\mu(u)-q_\nu(u)\bigr)^2\,\mathrm du,$
+optimising (1)–(2) is equivalent to finding knots that yield the *best piece‑wise linear
+approximations* of all empirical quantile functions $q\_i$.
+
+We implement three solvers:
+
+* **`de_opt()`**— global optimisation via differential evolution (\pkg{DEoptim});
+* **`agg_step()`**— greedy *aggregation* (backward elimination);
+* **`div_step()`**— greedy *division* (forward selection).
+
+
+---
+
+## Utilities
+
+```{r utils-funs, filename="utils.R"}
+#' Squared 2‑Wasserstein distance on an equally‑spaced grid
+#'
+#' Computes
+#' \deqn{ d_W^2(q_1,q_2)=\int_0^1 \bigl[q_1(u)-q_2(u)\bigr]^2\,du }
+#' when the two quantile functions \eqn{q_1} and \eqn{q_2} have already been
+#' evaluated on the **same, equally‑spaced probability grid** (including
+#' end‑points 0 and 1).  The integral is approximated by the simple arithmetic
+#' mean across grid points.
+#'
+#' @param q1,q2 Numeric vectors **of equal length** containing the quantile
+#'   values for the two distributions.
+#'
+#' @return A single numeric value – the squared 2‑Wasserstein distance.
+#'
+#' @examples
+#' probs <- seq(0, 1, length.out = 102)
+#' q1 <- qnorm(probs, mean = 0)
+#' q2 <- qnorm(probs, mean = 1)
+#' was_sq(q1, q2)
+#' @export
+was_sq <- function(q1, q2) {
+  stopifnot(is.numeric(q1), is.numeric(q2), length(q1) == length(q2))
+  mean((q1 - q2)^2)
+}
+```
+
+
+------------------------------------------------------------------------
+
+## Class: `WtDist`
+
+```{r}
+#' Wearable‑time Distribution (WtDist)
+#'
+#' @param data list of numeric vectors (measurements per subject)
+#' @param ran  numeric length‑2 range; defaults to the global min / max.
+#' @param M    number of interior points for quantile evaluation.
+#' @export
+WtDist <- function(data, ran = NULL, M = 200) {
+  stopifnot(is.list(data), M >= 50)
+  dat <- lapply(data, as.numeric)
+  if (is.null(ran)) {
+    rng <- c(min(vapply(dat, min, 0)),
+           max(vapply(dat, max, 0)))
+  } else {
+    rng <- ran
+  }
+  gr  <- seq(0, 1, length.out = M + 2)  # include endpoints 0 and 1
+  qts <- lapply(dat, quantile, probs = gr, names = FALSE, type = 8)
+  ecf <- lapply(dat, ecdf)              # empirical CDFs
+  structure(list(data   = dat,
+                 range  = rng,
+                 M      = M,
+                 grid   = gr,
+                 qtiles = qts,
+                 ecdfs  = ecf,
+                 distM  = NULL),
+            class = "WtDist")
+}
+
+#' @export
+print.WtDist <- function(x, ...) {
+  cat("WtDist with", length(x$data), "subjects; M =", x$M, "\n")
+}
+```
+
+
+
+### Quantile amalgamation and Wasserstein arrays
+
+```{r}
+#' Piece‑wise linearised quantiles after applying candidate cut‑offs
+#'
+#' @param obj   a `WtDist` object.
+#' @param cuts  numeric vector of **strictly increasing** interior thresholds.
+#' @param fixed optional numeric vector of additional fixed cut‑offs (e.g., 70, 181).
+#' @return List of length *n* containing amalgamated quantile vectors.
+#' @keywords internal
+q_amalg <- function(obj, cuts, fixed = NULL) {
+  stopifnot(inherits(obj, "WtDist"))
+  tm <- sort(c(fixed, cuts))
+  n  <- length(obj$data)
+  res <- vector("list", n)
+  for (i in seq_len(n)) {
+    Fi <- obj$ecdfs[[i]]
+    pk <- c(0, Fi(tm), 1)                     # probabilities at knots
+    qk <- quantile(obj$data[[i]], probs = pk, names = FALSE, type = 8)
+    res[[i]] <- approx(pk, qk, xout = obj$grid, ties = "ordered")$y
+  }
+  res
+}
+
+#' @keywords internal
+w2_matrix <- function(qts) {
+  n <- length(qts)
+  mat <- matrix(0, n, n)
+  for (i in 1:(n - 1))
+    for (j in (i + 1):n)
+      mat[i, j] <- was_sq(qts[[i]], qts[[j]])
+  mat
+}
+```
+
+
+------------------------------------------------------------------------
+
+
+## Loss functions
+
+```{r loss1}
+#' Loss 1 – distribution fidelity
+#'
+#' Implements equation (1) of the paper:
+#' \deqn{ \mathcal{L}_1(t;h) \;=\;
+#'   \frac{1}{n}\sum_{i=1}^{n} d_W^2\bigl(h_i, h_i^{(t)}\bigr), }
+#' where \eqn{d_W} is the squared 2‑Wasserstein distance computed on an
+#' equally‑spaced grid of quantile values.
+#'
+#' @param obj  A [`WtDist`] object.
+#' @param cuts Numeric vector of *interior* thresholds to optimise.
+#' @param fixed Optional numeric vector of additional fixed thresholds.
+#'
+#' @return A single numeric value – the Loss 1 objective.
+#' @export
+loss1 <- function(obj, cuts, fixed = NULL) {
+  qa <- q_amalg(obj, cuts, fixed)
+  mean(vapply(seq_along(qa),
+              function(i) was_sq(obj$qtiles[[i]], qa[[i]]),
+              numeric(1)))
+}
+```
+
+
+```{r loss2}
+#' Loss 2 – geometry preservation
+#'
+#' Implements equation (2) of the paper:
+#' \deqn{ \mathcal{L}_2(t;h) \;=\;
+#'   \frac{2}{n(n-1)}\sum_{i<j}
+#'   \Bigl[d_W(h_i,h_j)-d_W\bigl(h_i^{(t)},h_j^{(t)}\bigr)\Bigr]^2. }
+#'
+#' @inheritParams loss1
+#' @return A single numeric value – the Loss 2 objective.
+#' @export
+loss2 <- function(obj, cuts, fixed = NULL) {
+  if (is.null(obj$distM))
+    obj$distM <- w2_matrix(obj$qtiles)
+  qa <- q_amalg(obj, cuts, fixed)
+  da <- w2_matrix(qa)
+  n  <- length(qa)
+  2 * sum((obj$distM - da)^2) / (n * (n - 1))
+}
+```
+
+
+
+------------------------------------------------------------------------
+
+## Differential‑evolution solver
+
+```{r}
+#' Differential‑Evolution search for optimal thresholds
+#'
+#' @param obj   a `WtDist` object.
+#' @param K     number of interior thresholds to estimate.
+#' @param loss  either "L1" or "L2".
+#' @param fixed optional numeric vector of fixed cut‑offs.
+#' @param ...   further args passed to [DEoptim::DEoptim()].
+#' @return list with `thresholds` (including end‑points) and `objective`.
+#' @export
+de_opt <- function(obj, K = 4, loss = c("L1", "L2"), fixed = NULL, ...) {
+  loss <- match.arg(loss)
+  ff   <- if (loss == "L1") loss1 else loss2
+  lo <- obj$range[1]; hi <- obj$range[2]
+  bounds <- cbind(rep(lo, K), rep(hi, K))
+  pen <- function(z) { diffz <- diff(sort(z)); 1e6 * sum(pmax(-diffz, 0)^2) }
+  fn  <- function(par, ...) ff(obj, sort(par), fixed) + pen(par)
+  out <- DEoptim::DEoptim(fn, lower = bounds[, 1], upper = bounds[, 2], ...)
+  best <- sort(out$optim$bestmem)
+  list(thresholds = c(obj$range[1], fixed, best, obj$range[2]),
+       objective   = out$optim$bestval)
+}
+```
+
+
+------------------------------------------------------------------------
+
+## Greedy step‑wise algorithms
+
+```{r}
+#' Greedy backward elimination of thresholds
+#' @export
+agg_step <- function(obj, K, loss = c("L1", "L2"), init = NULL, fixed = NULL) {
+  loss <- match.arg(loss); ff <- if (loss == "L1") loss1 else loss2
+  th <- sort(unique(c(init, fixed, ceiling(obj$range[1]) + 1:floor(obj$range[2] - 1))))
+  history <- list()
+  while (length(setdiff(th, fixed)) > K) {
+    vals <- sapply(setdiff(th, fixed), function(t) ff(obj, setdiff(th, t), fixed))
+    drop <- setdiff(th, fixed)[which.min(vals)]
+    th <- setdiff(th, drop)
+    history[[length(history) + 1]] <- list(drop = drop, loss = min(vals))
+  }
+  list(thresholds = c(obj$range[1], th, obj$range[2]), history = history)
+}
+```
+
+```{r}
+#' Greedy forward selection of thresholds
+#' @export
+div_step <- function(obj, K, loss = c("L1", "L2"), fixed = NULL) {
+  loss <- match.arg(loss); ff <- if (loss == "L1") loss1 else loss2
+  th <- sort(fixed)
+  history <- list()
+  cand <- setdiff(seq(ceiling(obj$range[1]) + 1, floor(obj$range[2]) - 1), th)
+  while (length(setdiff(th, fixed)) < K) {
+    vals <- sapply(cand, function(t) ff(obj, sort(c(th, t)), fixed))
+    add  <- cand[which.min(vals)]
+    th   <- sort(c(th, add)); cand <- setdiff(cand, add)
+    history[[length(history) + 1]] <- list(add = add, loss = min(vals))
+  }
+  list(thresholds = c(obj$range[1], th, obj$range[2]), history = history)
+}
+```
+
+------------------------------------------------------------------------
+
+# Example workflow
+
+```{r, eval = FALSE}
+# library(optimalThreshold)
+set.seed(123)
+example_data <- replicate(8, rnorm(288, 110, 18), simplify = FALSE)
+wd <- WtDist(example_data)
+
+# Find four optimal cut‑offs that best preserve each distribution (L1):
+res <- de_opt(wd, K = 4, loss = "L1")
+res$thresholds
+
+---
+
+
+
+## Documenting the package
+
+```{r}
+litr::document() # <-- use instead of devtools::document()
+# devtools::build()
+# devtools::install()
+# devtools::check(document = FALSE)
+```
+

@@ -1,0 +1,314 @@
+---
+title: "Implement‑Optimal‑Threshold"
+author: "Farhad de Sousa"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    latex_engine: xelatex   
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# ----- set CRAN mirror & helper pkgs ------------------------------------
+if (is.null(getOption("repos")["CRAN"]) ||
+    getOption("repos")["CRAN"] == "@CRAN@")
+  options(repos = c(CRAN = "https://cloud.r-project.org"))
+
+if (!requireNamespace("gtools", quietly = TRUE))
+  install.packages("gtools")
+
+# ----- install or load *optimalThreshold* -------------------------------
+# devtools::install_local("optimalThreshold", force = TRUE, upgrade = "never")
+#   └─ reinstall every time you knit so NAMESPACE has the latest @export's
+
+library(optimalThreshold)   # now contains de_opt(), agg_step(), div_step()
+library(DEoptim)
+library(ggplot2)
+
+set.seed(42)
+```
+
+## Background
+
+Wearable devices such as continuous–glucose monitors (CGMs) yield dense
+time–series that practitioners typically compress into
+*time–in–range* (TIR) histograms by fixing clinical cut‑points
+(e.g. 70 mg/dL, 180 mg/dL). Park *et al.* (2025) proposed an optimisation framework that
+*learns* the cut‑points, balancing the interpretability of the TIR framework while still making use of the high frequency data from these modern devices. They minimise either
+
+$$
+\mathcal L_1=\frac1n\sum_{i=1}^n d_W^2\bigl(h_i,h_i^{(t)}\bigr)
+\quad\text{or}\quad
+\mathcal L_2=\frac{2}{n(n-1)}\sum_{i<j}\bigl[d_W(h_i,h_j)-d_W\bigl(h_i^{(t)},h_j^{(t)}\bigr)\bigr]^2,
+$$
+
+where $d\_W$ is the squared 2‑Wasserstein distance and $h\_i^{(t)}$ is the histogram obtained after amalgamating the intervals defined by interior thresholds $t$. Their paper shows that optimising either loss is equivalent to finding the best piece‑wise linear approximation of the empirical quantile functions.
+
+We first reproduce a toy simulation from the paper and then design our own *granularity* experiment. We generate our syntheitic data from a mixture of uniforms:
+
+```{r MoU}
+# -------- 1. Mixture‑of‑uniforms generator (paper’s Setting 1 / 2) -------
+simul_uniform_mixture <- function(n_samples,
+                                  setting = c("Setting1", "Setting2"),
+                                  n_obs    = 1000,
+                                  thresholds = c(40, 70, 180, 250, 400)) {
+  setting <- match.arg(setting)
+  n_int   <- length(thresholds) - 1
+  stopifnot(n_int == 4)
+  if (!requireNamespace("gtools", quietly = TRUE))
+    install.packages("gtools")
+
+  # --- Dirichlet weights ------------------------------------------------
+  if (setting == "Setting1") {
+    alpha <- c(.3, .4, .2, .1) * 20
+    w_mat <- gtools::rdirichlet(n_samples, alpha)
+  } else {
+    fixed <- c(.2, .1)  # last two intervals fixed
+    tmp   <- gtools::rdirichlet(n_samples, rep(.5, 2) * 5)
+    w_mat <- cbind(tmp * (1 - sum(fixed)), matrix(fixed, n_samples, 2, byrow = TRUE))
+  }
+
+  # --- simulate draws ---------------------------------------------------
+  out <- vector("list", n_samples)
+  for (i in seq_len(n_samples)) {
+    w <- w_mat[i, ]
+    x <- numeric(n_obs)
+    for (j in seq_len(n_obs)) {
+      k  <- sample.int(n_int, 1, prob = w)
+      lo <- thresholds[k]; hi <- thresholds[k + 1]
+      x[j] <- runif(1, lo, hi)
+    }
+    out[[i]] <- x
+  }
+  out
+}
+```
+
+```{r generate}
+# -------- 2. Generate synthetic data ------------------------------------
+data_list <- simul_uniform_mixture(n_samples = 20, setting = "Setting1")
+wd        <- WtDist(data_list)   # build the distribution object
+```
+
+Let's run the Differential Evolution algorithm from our package in parallel:
+
+```{r}
+skip_optimize = FALSE
+if (!skip_optimize) {
+## 1) pick a sensible core count -----------------------------------------
+ncores <- as.integer(
+Sys.getenv("SLURM_CPUS_ON_NODE",
+unset = parallel::detectCores(logical = FALSE))
+)
+ncores <- max(1, min(ncores, 8)) # cap at 8 to stay well below 128‑conn limit
+cl <- parallel::makeCluster(ncores, outfile = "") # outfile="" avoids extra files
+doParallel::registerDoParallel(cl)
+## 2) preload package on all workers so they don't reopen it each time ----
+parallel::clusterEvalQ(cl, library(optimalThreshold))
+## 3) run DEoptim with smaller itermax *or* population --------------------
+K_int <- 3
+res_de <- de_opt(
+wd, K = K_int, loss = "L1",
+control = list(
+itermax = 40, # 40 × 8 = 320 evaluations << 128 connections
+NP = 8 * K_int,
+parallelType = 1,
+trace = FALSE
+)
+)
+parallel::stopCluster(cl)
+}
+```
+
+Let's also run the step-wise aggregation and division algorithms from the package:
+```{r}
+if (!skip_optimize) {
+res_agg <- agg_step(wd, K = K_int, loss = "L1")
+res_div <- div_step(wd, K = K_int, loss = "L1")
+}
+
+```
+
+```{r}
+# Compute comparable Loss‑1 values for all three solutions
+obj_de <- res_de$objective
+obj_agg <- loss1(wd, res_agg$thresholds[-c(1, length(res_agg$thresholds))])
+obj_div <- loss1(wd, res_div$thresholds[-c(1, length(res_div$thresholds))])
+knitr::kable(
+data.frame(Method = c("Differential Evolution", "Greedy Aggregation", "Greedy Division"),
+Loss = signif(c(obj_de, obj_agg, obj_div), 4)),
+caption = "Loss‑1 objective achieved by each method"
+)
+```
+
+```{r}
+# -------- 5. Visualise thresholds on subject 1’s histogram --------------
+plot_hist <- function(x, cuts, title) {
+ggplot(data.frame(x), aes(x)) +
+geom_histogram(binwidth = 5, fill = "grey70", colour = "white") +
+geom_vline(xintercept = cuts, colour = "red", linewidth = 1.1) +
+labs(title = title, x = "Measurement value") +
+theme_minimal()
+}
+subject1 <- data_list[[1]]
+plot_hist(subject1, res_de$thresholds, "DE‑optim thresholds")
+```
+
+```{r}
+plot_hist(subject1, res_agg$thresholds, "Greedy aggregation thresholds")
+```
+
+```{r}
+plot_hist(subject1, res_div$thresholds, "Greedy division thresholds")
+```
+# 
+# ```{r optimize-de, message=FALSE}
+# # Differential‑evolution fit for the toy example
+# K_int <- 3
+# res_de  <- de_opt(wd, K = K_int, loss = "L1",
+#                   control = list(itermax = 40, NP = 8 * K_int, trace = FALSE))
+# res_agg <- agg_step(wd, K = K_int, loss = "L1")
+# res_div <- div_step(wd, K = K_int, loss = "L1")
+# ```
+# 
+# ```{r loss-table, echo=FALSE}
+# knitr::kable(
+#   data.frame(Method = c("Differential Evolution", "Greedy Aggregation", "Greedy Division"),
+#              Loss   = signif(c(res_de$objective,
+#                               loss1(wd, res_agg$thresholds[-c(1,length(res_agg$thresholds))]),
+#                               loss1(wd, res_div$thresholds[-c(1,length(res_div$thresholds))])),4)),
+#   caption = "Loss‑1 objective achieved by each method")
+# ```
+
+## Goal
+
+The original paper fixed the number of interior thresholds $K$ and compared optimisation algorithms. We instead investigate the **misspecification of $K$**:
+
+> How do reconstruction fidelity and cut‑point accuracy change when the analyst chooses $K$ that is smaller, equal to, or larger than the true $K^{\*}$?
+
+## Experimental set‑up
+
+
+- True cut‑offs: interior set ${70,180,250}$ ($K^{\*}=3$).
+- Synthetic histograms: $n\_\text{subj}=100$ per replicate drawn from Settings 1 \\& 2.
+- Noise: jitter each true cut‑off by $\mathcal N(0,\sigma^2)$ with $\sigma\in{0,5}$.
+- Analyst‑chosen $K$: ${3,5,9}$.
+- Replicates: $R=5$ Monte‑Carlo runs per configuration.
+- Method: Differential Evolution (DE) only; \texttt{itermax = 25}, \texttt{NP = 10 K}.
+- Metrics:
+  - Loss‑1 ($\mathcal L\_1$);
+  - symmetric Hausdorff distance between true and estimated cut‑offs;
+  - run‑time (s).
+
+```{r granularity-experiment, message=FALSE}
+library(doParallel); library(foreach); library(data.table)
+
+# Parallel backend -------------------------------------------------------
+cl <- makeCluster(min(60, parallel::detectCores(logical = FALSE)))
+registerDoParallel(cl)
+clusterEvalQ(cl, {library(optimalThreshold); library(DEoptim)})
+
+# Grid parameters --------------------------------------------------------
+true_cuts <- c(70,180,250)
+settings  <- c("Setting1","Setting2")
+K_vals    <- c(3,5,9)
+noise_sd  <- c(0,5)
+n_subj    <- 100
+n_reps    <- 5
+
+haus1d <- function(est, tru){
+  max(c(sapply(est, function(x) min(abs(x-tru))),
+        sapply(tru, function(x) min(abs(x-est))))) }
+
+results_de <- foreach(set=settings, .combine=rbind) %:%
+  foreach(sigma=noise_sd, .combine=rbind) %:%
+    foreach(rep=seq_len(n_reps), .combine=rbind,
+            .packages=c("optimalThreshold","DEoptim")) %dopar% {
+      data_list <- simul_uniform_mixture(n_samples=n_subj, setting=set,
+                                         thresholds=c(40,true_cuts,400), n_obs=1000)
+      jittered  <- pmax(40,pmin(400,true_cuts + rnorm(3,0,sigma)))
+      wd_rep    <- WtDist(data_list, ran=c(40,400))
+      do.call(rbind, lapply(K_vals, function(K){
+        t_sec <- system.time(
+          res <- de_opt(wd_rep, K=K, loss="L1",
+                         control=list(itermax=25, NP=10*K, trace=FALSE)))[3]
+        data.frame(setting=set, sigma=sigma, rep=rep, K=K,
+                   loss1=res$objective,
+                   hausdorff=haus1d(res$thresholds[-c(1,length(res$thresholds))],
+                                     jittered),
+                   runtime=t_sec)
+      })) }
+stopCluster(cl)
+```
+
+```{r granularity-summary, echo=FALSE}
+summary_tbl <- as.data.table(results_de)[ , .(mean_loss = mean(loss1),
+                                              mean_haus = mean(hausdorff),
+                                              mean_sec  = mean(runtime)),
+                                          by=.(setting,sigma,K)]
+knitr::kable(summary_tbl, caption="DE‑only granularity experiment: mean metrics")
+```
+
+```{r granularity-plots, echo=FALSE, fig.width=7, fig.height=4}
+library(dplyr)
+plot_dat <- results_de %>%
+  mutate(sigma=factor(sigma, levels=noise_sd, labels=paste0("sigma=",noise_sd))) %>%
+  group_by(setting,sigma,K) %>%
+  summarise(mean_loss=mean(loss1), se_loss=sd(loss1)/sqrt(n()),
+            mean_haus=mean(hausdorff), se_haus=sd(hausdorff)/sqrt(n()), .groups="drop")
+
+p_loss <- ggplot(plot_dat, aes(K, mean_loss, colour=sigma))+
+  geom_line()+geom_point()+
+  geom_errorbar(aes(ymin=mean_loss-1.96*se_loss, ymax=mean_loss+1.96*se_loss), width=.15)+
+  facet_wrap(~setting)+theme_minimal()+
+  labs(title="Loss‑1 across analyst‑chosen K", x="K", y="mean Loss‑1", colour="jitter")
+
+p_haus <- ggplot(plot_dat, aes(K, mean_haus, colour=sigma))+
+  geom_line()+geom_point()+
+  geom_errorbar(aes(ymin=mean_haus-1.96*se_haus, ymax=mean_haus+1.96*se_haus), width=.15)+
+  facet_wrap(~setting)+theme_minimal()+
+  labs(title="Hausdorff error across analyst‑chosen K", x="K", y="mean distance", colour="jitter")
+
+p_loss; p_haus
+```
+
+## Results and discussion
+
+
+* **Fidelity ($\mathcal L_1$).**  
+  The mean $\mathcal L_1$ is highest for $K = 3$.  
+  Increasing $K$ to 5 roughly halves the loss, and pushing to 9 quarters
+  it again. This monotone drop is expected: with more break‑points the piece‑wise
+  linear quantile approximation can hug each empirical curve more
+  closely, reducing reconstruction error.
+
+* **Cut‑off accuracy (Hausdorff).**  
+  The symmetric Hausdorff distance tells the opposite story.  
+  At $K=3$ the inferred thresholds sit within ≈ 6–12 mg/dL of the truth.
+  Over‑specifying to $K=5$ inflates the error eight‑fold, and at
+  $K=9$ the gap exceeds 90 mg/dL.  
+  Extra thresholds must be placed somewhere; DE tends to insert them in
+  data‑dense yet clinically uninformative regions, leaving at least one
+  true cut‑off unmatched.
+
+* **Effect of measurement noise.**  
+  Jittering the ground‑truth cut‑offs by $\sigma=5$ mg/dL barely
+  shifts either metric (≤ 1 unit in $\mathcal L_1$, ≈ 2–5 mg/dL in
+  Hausdorff) but does not change their ordering.  
+  This suggests the DE optimiser is driven more by global distribution
+  shape than by small perturbations of the “true” thresholds.
+
+* **Run‑time.**  
+  Run time scales roughly linearly with $K$
+  (≈ 10 s → 20 s → 38 s).
+
+**Take‑away.**  
+Learning too *few* thresholds harms fidelity; learning too *many*
+degrades interpretability by drifting away from clinically meaningful
+cut‑points.  In practice one should balance these objectives—e.g.\ by a
+CV‐style elbow plot or an information criterion—rather than fixing $K$
+blindly.  Within the range tested, the DE‑based estimator is robust to
+moderate measurement noise and retains acceptable run‑time.
+
+

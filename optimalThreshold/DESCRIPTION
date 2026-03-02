@@ -1,0 +1,16 @@
+Package: optimalThreshold
+Title: Optimal Data‑Driven Thresholds for Wearable‑Device Distributiosn
+    via Piecewise Linearization of Quantile Functions
+Version: 0.0.0.9000
+Authors@R: 
+    person("Farhad", "de Sousa", , "fdesousa@usc.edu", role = c("aut", "cre"))
+Description: This package implements the optimal thresholding method
+    proposed in Park et al., which finds a good piecewise linearization of
+    qunatile functions for wearable device data. The paper can be found
+    at: https://arxiv.org/pdf/2501.11777.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.3
+LitrVersionUsed: 0.9.3
+LitrId: 7dabc249b51b386b7ff04d688e10c934
