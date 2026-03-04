@@ -1,0 +1,190 @@
+---
+title: "optimalThreshold Demo on Simulated Data"
+author: "Farhad de Sousa"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+if (is.null(getOption("repos")["CRAN"]) || getOption("repos")["CRAN"] == "@CRAN@") {
+  options(repos = c(CRAN = "https://cloud.r-project.org"))
+}
+
+check_pkg <- function(pkg) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    stop(
+      paste0(
+        "Package '", pkg, "' is required. Install it first with install.packages('", pkg, "')."
+      ),
+      call. = FALSE
+    )
+  }
+}
+
+for (pkg in c("pkgload", "ggplot2", "DEoptim")) {
+  check_pkg(pkg)
+}
+
+# Load the local package directly from this repository (no installation needed)
+pkgload::load_all("optimalThreshold", export_all = FALSE, quiet = TRUE)
+
+library(ggplot2)
+
+set.seed(42)
+```
+
+## Demo Goal
+
+This demo simulates wearable-style distributions from a mixture of uniforms,
+fits optimal thresholds with all three methods in `optimalThreshold`, and visualizes the estimated cut-points.
+
+## Simulate Data
+
+```{r simulate-data}
+simul_uniform_mixture <- function(n_samples,
+                                  setting = c("Setting1", "Setting2"),
+                                  n_obs = 1000,
+                                  thresholds = c(40, 70, 180, 250, 400)) {
+  rdirichlet_local <- function(n, alpha) {
+    draws <- matrix(rgamma(n * length(alpha), shape = alpha, rate = 1), nrow = n, byrow = TRUE)
+    draws / rowSums(draws)
+  }
+
+  setting <- match.arg(setting)
+  n_int <- length(thresholds) - 1
+  stopifnot(n_int == 4)
+
+  if (setting == "Setting1") {
+    alpha <- c(0.3, 0.4, 0.2, 0.1) * 20
+    w_mat <- rdirichlet_local(n_samples, alpha)
+  } else {
+    fixed <- c(0.2, 0.1)
+    tmp <- rdirichlet_local(n_samples, rep(0.5, 2) * 5)
+    w_mat <- cbind(tmp * (1 - sum(fixed)), matrix(fixed, n_samples, 2, byrow = TRUE))
+  }
+
+  out <- vector("list", n_samples)
+  for (i in seq_len(n_samples)) {
+    w <- w_mat[i, ]
+    x <- numeric(n_obs)
+    for (j in seq_len(n_obs)) {
+      k <- sample.int(n_int, 1, prob = w)
+      x[j] <- runif(1, thresholds[k], thresholds[k + 1])
+    }
+    out[[i]] <- x
+  }
+  out
+}
+
+true_thresholds <- c(70, 180, 250)
+sim_data <- simul_uniform_mixture(
+  n_samples = 30,
+  setting = "Setting1",
+  n_obs = 1000,
+  thresholds = c(40, true_thresholds, 400)
+)
+
+wd <- WtDist(sim_data, ran = c(40, 400), M = 200)
+wd
+```
+
+## Fit All Three Methods
+
+```{r run-methods}
+K_int <- 3
+
+res_de <- de_opt(
+  wd,
+  K = K_int,
+  loss = "L1",
+  control = list(itermax = 40, NP = 10 * K_int, trace = FALSE)
+)
+
+res_agg <- agg_step(wd, K = K_int, loss = "L1")
+res_div <- div_step(wd, K = K_int, loss = "L1")
+
+results_tbl <- data.frame(
+  method = c("Differential Evolution", "Greedy Aggregation", "Greedy Division"),
+  interior_thresholds = c(
+    paste(round(res_de$thresholds[-c(1, length(res_de$thresholds))], 1), collapse = ", "),
+    paste(round(res_agg$thresholds[-c(1, length(res_agg$thresholds))], 1), collapse = ", "),
+    paste(round(res_div$thresholds[-c(1, length(res_div$thresholds))], 1), collapse = ", ")
+  ),
+  loss1 = c(
+    res_de$objective,
+    loss1(wd, res_agg$thresholds[-c(1, length(res_agg$thresholds))]),
+    loss1(wd, res_div$thresholds[-c(1, length(res_div$thresholds))])
+  )
+)
+
+knitr::kable(results_tbl, digits = 4, caption = "Estimated thresholds and Loss-1 by method")
+```
+
+## Plot Thresholds for Each Method
+
+```{r plot-functions}
+plot_thresholds <- function(x, est_thresholds, method_name, true_thresholds = NULL) {
+  p <- ggplot(data.frame(x = x), aes(x = x)) +
+    geom_histogram(binwidth = 5, fill = "grey75", color = "white") +
+    geom_vline(xintercept = est_thresholds, color = "#D81B60", linewidth = 1.1) +
+    labs(
+      title = paste0(method_name, " Thresholds on Simulated Subject"),
+      subtitle = "Solid magenta = estimated thresholds; dashed black = true thresholds",
+      x = "Measurement value",
+      y = "Count"
+    ) +
+    theme_minimal(base_size = 12)
+
+  if (!is.null(true_thresholds)) {
+    p <- p + geom_vline(
+      xintercept = true_thresholds,
+      color = "black",
+      linetype = "dashed",
+      linewidth = 0.9
+    )
+  }
+
+  p
+}
+
+subject_idx <- 1
+subject_data <- sim_data[[subject_idx]]
+```
+
+### Differential Evolution (`de_opt`)
+
+```{r plot-de}
+plot_thresholds(
+  x = subject_data,
+  est_thresholds = res_de$thresholds[-c(1, length(res_de$thresholds))],
+  method_name = "Differential Evolution (de_opt)",
+  true_thresholds = true_thresholds
+)
+```
+
+### Greedy Aggregation (`agg_step`)
+
+```{r plot-agg}
+plot_thresholds(
+  x = subject_data,
+  est_thresholds = res_agg$thresholds[-c(1, length(res_agg$thresholds))],
+  method_name = "Greedy Aggregation (agg_step)",
+  true_thresholds = true_thresholds
+)
+```
+
+### Greedy Division (`div_step`)
+
+```{r plot-div}
+plot_thresholds(
+  x = subject_data,
+  est_thresholds = res_div$thresholds[-c(1, length(res_div$thresholds))],
+  method_name = "Greedy Division (div_step)",
+  true_thresholds = true_thresholds
+)
+```
